@@ -1,0 +1,437 @@
+
+#!/usr/bin/env python3
+"""
+RIVET - Automated Git Release Notes Generator
+
+Generate clean, structured Markdown release notes from Git history.
+
+Requirements:
+    Python 3.10+
+    Git installed and available in PATH
+
+Examples:
+    python rivet.py
+    python rivet.py --from v1.0.0
+    python rivet.py --from v1.0.0 --to HEAD
+    python rivet.py --version 2.0.0 --output CHANGELOG.md
+    python rivet.py --include-unclassified
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+import subprocess
+import sys
+from dataclasses import dataclass
+from datetime import date
+from pathlib import Path
+from typing import Optional
+
+
+CATEGORIES = {
+    "feat": "Features",
+    "fix": "Bug Fixes",
+    "perf": "Performance",
+    "refactor": "Refactoring",
+    "docs": "Documentation",
+    "test": "Tests",
+    "build": "Build System",
+    "ci": "CI/CD",
+    "style": "Code Style",
+    "chore": "Maintenance",
+    "revert": "Reverts",
+}
+
+CATEGORY_ORDER = [
+    "Features",
+    "Bug Fixes",
+    "Performance",
+    "Refactoring",
+    "Documentation",
+    "Tests",
+    "Build System",
+    "CI/CD",
+    "Code Style",
+    "Maintenance",
+    "Reverts",
+    "Breaking Changes",
+    "Other Changes",
+]
+
+COMMIT_PATTERN = re.compile(
+    r"^(?P<type>[a-zA-Z]+)"
+    r"(?:\((?P<scope>[^)]+)\))?"
+    r"(?P<breaking>!)?"
+    r":\s*(?P<description>.+)$"
+)
+
+
+@dataclass
+class Commit:
+    """Represents a parsed Git commit."""
+
+    hash: str
+    subject: str
+    body: str
+    category: str
+    scope: Optional[str]
+    description: str
+    breaking: bool = False
+
+
+class RivetError(Exception):
+    """Raised when RIVET encounters an operational error."""
+
+
+def run_git(args: list[str], cwd: Path) -> str:
+    """Execute a Git command and return its standard output."""
+
+    try:
+        result = subprocess.run(
+            ["git", *args],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        raise RivetError(
+            "Git was not found. Install Git and add it to PATH."
+        ) from exc
+
+    if result.returncode != 0:
+        message = result.stderr.strip() or "Unknown Git error."
+        raise RivetError(message)
+
+    return result.stdout
+
+
+def validate_repository(path: Path) -> Path:
+    """Resolve and validate the target Git repository."""
+
+    path = path.resolve()
+
+    if not path.exists():
+        raise RivetError(f"Directory does not exist: {path}")
+
+    if not path.is_dir():
+        raise RivetError(f"Not a directory: {path}")
+
+    run_git(["rev-parse", "--git-dir"], path)
+
+    return path
+
+
+def parse_commit(record: str) -> Optional[Commit]:
+    """Parse a single commit record from Git output."""
+
+    parts = record.split("\x1f", 2)
+
+    if len(parts) != 3:
+        return None
+
+    commit_hash, subject, body = parts
+
+    subject = subject.strip()
+    body = body.strip()
+
+    if not commit_hash or not subject:
+        return None
+
+    match = COMMIT_PATTERN.match(subject)
+
+    if match:
+        commit_type = match.group("type").lower()
+        scope = match.group("scope")
+        description = match.group("description").strip()
+
+        category = CATEGORIES.get(commit_type, "Other Changes")
+
+        breaking = bool(match.group("breaking")) or bool(
+            re.search(
+                r"^BREAKING CHANGE:\s*.+",
+                body,
+                flags=re.MULTILINE | re.IGNORECASE,
+            )
+        )
+    else:
+        scope = None
+        description = subject
+        category = "Other Changes"
+        breaking = bool(
+            re.search(
+                r"^BREAKING CHANGE:\s*.+",
+                body,
+                flags=re.MULTILINE | re.IGNORECASE,
+            )
+        )
+
+    return Commit(
+        hash=commit_hash[:7],
+        subject=subject,
+        body=body,
+        category=category,
+        scope=scope,
+        description=description,
+        breaking=breaking,
+    )
+
+
+def collect_commits(
+    repo: Path,
+    start_ref: Optional[str],
+    end_ref: str,
+) -> list[Commit]:
+    """Collect commits from a Git revision range."""
+
+    if start_ref:
+        revision = f"{start_ref}..{end_ref}"
+    else:
+        revision = end_ref
+
+    output = run_git(
+        [
+            "log",
+            "--no-merges",
+            f"--format=%H%x1f%s%x1f%b%x1e",
+            revision,
+        ],
+        repo,
+    )
+
+    commits = []
+
+    for record in output.split("\x1e"):
+        record = record.strip()
+
+        if not record:
+            continue
+
+        commit = parse_commit(record)
+
+        if commit:
+            commits.append(commit)
+
+    return commits
+
+
+def escape_markdown(text: str) -> str:
+    """Escape characters that could break Markdown list formatting."""
+
+    return text.replace("\n", " ").replace("\r", " ").strip()
+
+
+def format_commit(commit: Commit) -> str:
+    """Format a commit as a Markdown bullet."""
+
+    description = escape_markdown(commit.description)
+
+    if commit.scope:
+        scope = escape_markdown(commit.scope)
+        description = f"**{scope}:** {description}"
+
+    return f"- {description} (`{commit.hash}`)"
+
+
+def generate_release_notes(
+    commits: list[Commit],
+    version: str,
+    release_date: str,
+    include_unclassified: bool = False,
+) -> str:
+    """Generate structured Markdown release notes."""
+
+    if not commits:
+        return (
+            f"# Release {version}\n\n"
+            f"**Date:** {release_date}\n\n"
+            "No commits were found in this revision range.\n"
+        )
+
+    groups: dict[str, list[Commit]] = {
+        category: [] for category in CATEGORY_ORDER
+    }
+
+    for commit in commits:
+        if commit.breaking:
+            groups["Breaking Changes"].append(commit)
+
+        if (
+            commit.category != "Other Changes"
+            or include_unclassified
+        ):
+            groups[commit.category].append(commit)
+
+    lines = [
+        f"# Release {version}",
+        "",
+        f"**Date:** {release_date}",
+        "",
+        f"**Total commits:** {len(commits)}",
+        "",
+    ]
+
+    for category in CATEGORY_ORDER:
+        entries = groups[category]
+
+        if not entries:
+            continue
+
+        lines.extend([
+            f"## {category}",
+            "",
+        ])
+
+        for commit in entries:
+            lines.append(format_commit(commit))
+
+        lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Configure command-line arguments."""
+
+    parser = argparse.ArgumentParser(
+        prog="rivet",
+        description=(
+            "Generate structured Markdown release notes "
+            "from Git commit history."
+        ),
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+
+    parser.add_argument(
+        "--repo",
+        type=Path,
+        default=Path.cwd(),
+        help="Path to the Git repository.",
+    )
+
+    parser.add_argument(
+        "--from",
+        dest="start_ref",
+        default=None,
+        help="Starting Git reference (exclusive).",
+    )
+
+    parser.add_argument(
+        "--to",
+        dest="end_ref",
+        default="HEAD",
+        help="Ending Git reference (inclusive).",
+    )
+
+    parser.add_argument(
+        "--version",
+        default="Unreleased",
+        help="Release version displayed in the output.",
+    )
+
+    parser.add_argument(
+        "--date",
+        dest="release_date",
+        default=date.today().isoformat(),
+        help="Release date in YYYY-MM-DD format.",
+    )
+
+    parser.add_argument(
+        "--output",
+        type=Path,
+        help="Output Markdown file. Prints to stdout if omitted.",
+    )
+
+    parser.add_argument(
+        "--include-unclassified",
+        action="store_true",
+        help="Include commits without recognized conventional prefixes.",
+    )
+
+    return parser
+
+
+def main() -> int:
+    """Run the RIVET command-line application."""
+
+    parser = build_parser()
+    args = parser.parse_args()
+
+    try:
+        try:
+            date.fromisoformat(args.release_date)
+        except ValueError as exc:
+            raise RivetError(
+                "Invalid date. Use YYYY-MM-DD format."
+            ) from exc
+
+        repo = validate_repository(args.repo)
+
+        commits = collect_commits(
+            repo=repo,
+            start_ref=args.start_ref,
+            end_ref=args.end_ref,
+        )
+
+        notes = generate_release_notes(
+            commits=commits,
+            version=args.version,
+            release_date=args.release_date,
+            include_unclassified=args.include_unclassified,
+        )
+
+        if args.output:
+            output_path = args.output.resolve()
+
+            if output_path.exists() and output_path.is_dir():
+                raise RivetError(
+                    f"Output path is a directory: {output_path}"
+                )
+
+            output_path.parent.mkdir(
+                parents=True,
+                exist_ok=True,
+            )
+
+            output_path.write_text(
+                notes,
+                encoding="utf-8",
+            )
+
+            print(f"Release notes saved to: {output_path}")
+            print(f"Commits processed: {len(commits)}")
+
+        else:
+            sys.stdout.write(notes)
+
+        return 0
+
+    except RivetError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    except OSError as exc:
+        print(f"File error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+
+# Generate notes from the entire Git history
+python rivet.py
+
+# Generate notes between two versions
+python rivet.py --from v1.0.0 --to HEAD
+
+# Generate notes for a specific release
+python rivet.py --from v1.0.0 --version 2.0.0
+
+# Save the result to CHANGELOG.md
+python rivet.py --from v1.0.0 --version 2.0.0 --output CHANGELOG.md
+
+# Include commits without conventional prefixes
+python rivet.py --include-unclassified
